@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!--
+      RELEASE / DEFAULT NETWORK SECURITY POLICY (M021-C):
+      Blocks all cleartext HTTP connections from LINKVYUH itself (including API 26-27)
+      and trusts system Certificate Authorities only.
+      Debug builds override this policy via src/debug/res/xml/network_security_config.xml.
+    -->
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

@@ -1,0 +1,20 @@
+# UI & Design Standards (LINKVYUH Android App)
+
+Applies ONLY when the task builds or changes Android UI screens (Kotlin, Jetpack Compose, Material 3). For backend-only work, ignore this file.
+
+You are an expert Senior Mobile UI/UX Engineer. Whenever building or modifying any UI screen, follow these strict rules:
+
+1. **Modern Design System:** Follow strict Material 3 (Material You) guidelines with a clean, minimalist aesthetic (inspired by Linear, Cred, and modern fintech/productivity apps). Never generate raw, unstyled, or cluttered layouts.
+2. **Spacing & Breathing Room:** Use consistent spacing multiples (8dp, 16dp, 24dp). Minimum 16dp horizontal screen padding and generous padding inside cards.
+3. **Color & Surface Hierarchy:** Avoid pure black (#000000) and loud default gradients. Use subtle tonal surface elevation, soft neutral backgrounds, 1 primary brand accent color, and thin 1dp borders (opacity 0.08 - 0.12) to separate cards.
+4. **Typography:** Clear hierarchy: bold concise headings, medium-weight titles, muted secondary labels. Never use walls of text.
+5. **Icons & Components:** No emojis. Use Material Symbols as vector drawables (add only the icons needed; do not import the whole material-icons-extended library). Rounded corners 12dp to 16dp for cards and buttons, with smooth state transitions.
+6. **Code Quality:** Keep UI components modular and reusable. Never break existing backend API connections or business logic when upgrading the UI.
+7. **Security screens (warning, blocked, unknown, offline):**
+   - Use clear semantic colors from MaterialTheme (error, errorContainer, a caution tone) with text contrast of at least WCAG AA (4.5:1). Minimalism must never hide a danger state.
+   - Say plainly, in 1 to 2 short sentences, what was found and what happens next.
+   - The safe action ("Go back") is the prominent filled button. A risky action ("Open anyway") is a low-emphasis text button behind an explicit confirmation dialog.
+   - Never show "safe" unless the backend result says so. Unknown, offline or incomplete scans are NOT safe.
+   - Never auto-open a blocked link.
+8. **Compose rules:** Use MaterialTheme colorScheme, typography and shapes tokens (no hardcoded colors inside components). Support light and dark themes. Touch targets at least 48dp. Add content descriptions for icons. Add @Preview functions. Keep business logic and networking out of composables (use ViewModel and state hoisting).
+9. **Preserve behavior:** Do not change link interception, API models or ViewModel contracts unless the milestone says so. After UI changes, run the Android build and the existing tests and report the real results.

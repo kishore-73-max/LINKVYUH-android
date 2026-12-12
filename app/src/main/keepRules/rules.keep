@@ -1,0 +1,22 @@
+# Add project specific R8 rules here.
+# Keep rules targeted strictly to reflection-based JSON serialization and Retrofit API metadata.
+
+# Preserve generic return types (e.g., Response<ScanResponse>), parameter annotations,
+# runtime annotations, and inner/enclosing metadata required by Retrofit & Gson.
+-keepattributes Signature,InnerClasses,EnclosingMethod,RuntimeVisibleAnnotations,RuntimeVisibleParameterAnnotations,AnnotationDefault,*Annotation*
+
+# Preserve the Retrofit service interface and all Retrofit HTTP-annotated methods against R8 shrinking
+# (allowobfuscation remains safe because Retrofit inspects annotations/signatures dynamically).
+-keep,allowobfuscation interface com.linkvyuh.app.network.LinkvyuhApiService {
+    @retrofit2.http.* <methods>;
+}
+
+# Preserve all Gson request/response models (including private nullable backing fields and constructors)
+# under com.linkvyuh.app.network.models so R8 never renames or strips reflected fields.
+-keep class com.linkvyuh.app.network.models.** {
+    <fields>;
+    <init>(...);
+}
+-keepclassmembers class com.linkvyuh.app.network.models.** {
+    *;
+}
