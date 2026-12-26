@@ -1,6 +1,9 @@
 package com.linkvyuh.app.network.models
 
 import com.google.gson.annotations.SerializedName
+import java.time.Instant
+import java.time.OffsetDateTime
+import java.time.format.DateTimeParseException
 
 /**
  * Authoritative six risk classifications returned by M018/M019 backend `risk_decision`.
@@ -115,8 +118,46 @@ data class ReputationInfo(
                         providerStatus.trim().equals("cached", ignoreCase = true)
                 )
 
+    val isCachedResponse: Boolean
+        get() = cached || providerStatus.trim().equals("cached", ignoreCase = true)
+
     val safeDetails: String
         get() = details.orEmpty()
+
+    /**
+     * Verifies cache freshness against [maxAgeMillis] (default 1h matching backend clean cache TTL).
+     * Missing, blank, or unparseable [checkedAt] timestamps fail closed as expired/unverified.
+     */
+    fun isFreshWithinCleanTtl(
+        nowMillis: Long = System.currentTimeMillis(),
+        maxAgeMillis: Long = CLEAN_CACHE_TTL_MS
+    ): Boolean {
+        val checkedAtMillis = parseIsoTimestampMillis(checkedAt) ?: return false
+        val ageMillis = nowMillis - checkedAtMillis
+        if (ageMillis < -MAX_CACHE_CLOCK_SKEW_MS) {
+            return false
+        }
+        return ageMillis <= maxAgeMillis
+    }
+
+    companion object {
+        const val CLEAN_CACHE_TTL_MS: Long = 3_600_000L
+        private const val MAX_CACHE_CLOCK_SKEW_MS: Long = 300_000L
+
+        internal fun parseIsoTimestampMillis(raw: String?): Long? {
+            val cleaned = raw?.trim().orEmpty()
+            if (cleaned.isEmpty()) return null
+            return try {
+                OffsetDateTime.parse(cleaned).toInstant().toEpochMilli()
+            } catch (_: DateTimeParseException) {
+                try {
+                    Instant.parse(cleaned).toEpochMilli()
+                } catch (_: DateTimeParseException) {
+                    null
+                }
+            }
+        }
+    }
 }
 
 /**
@@ -312,6 +353,9 @@ data class ThreatIntelProviderItem(
     @SerializedName("cached")
     val cached: Boolean? = null,
 
+    @SerializedName("checked_at")
+    val checkedAt: String? = null,
+
     @SerializedName("report_age_seconds")
     val reportAgeSeconds: Int? = null,
 
@@ -496,6 +540,83 @@ data class ScanResponse(
     }
 
     /**
+     * Returns true ONLY when external threat-intelligence evidence explicitly verified
+     * no known threat:
+     * A. Multi-provider `threat_intel` reports `no_known_threat_by_all_enabled` with
+     *    `completeness.complete == true` and all listed providers clean; OR
+     * B. When `threat_intel` is absent, legacy `reputation` represents a genuine clean
+     *    provider lookup (`isQueried && isNoKnownThreat`), not unconfigured/unknown/error,
+     *    and respects the 1h clean-cache TTL whenever served from cache.
+     */
+    fun hasVerifiedCleanReputation(nowMillis: Long = System.currentTimeMillis()): Boolean {
+        val ti = threatIntel
+        if (ti != null) {
+            val summaryClean = ti.summaryVerdict?.trim()
+                .equals("no_known_threat_by_all_enabled", ignoreCase = true)
+            val comp = ti.completeness
+            val enabledCount = comp?.enabled ?: 0
+            val answeredCount = comp?.answered ?: 0
+            val complete = comp?.complete == true &&
+                enabledCount > 0 &&
+                answeredCount >= enabledCount
+            val providers = ti.safeProviders
+            val hasSufficientProviders = providers.isNotEmpty() && providers.size >= enabledCount
+            val allProvidersClean = hasSufficientProviders && providers.all { item ->
+                val hasProviderId = !item.providerId.isNullOrBlank()
+                val verdictClean = item.verdict?.trim().equals("no_known_threat", ignoreCase = true)
+                val statusNorm = item.status?.trim()?.lowercase().orEmpty()
+                val statusOk = statusNorm == "queried" || statusNorm == "cached"
+                val isItemCached = item.cached == true || statusNorm == "cached"
+                val notStaleReason = !item.reasonCode?.trim()
+                    .equals("stale_or_undated_report", ignoreCase = true)
+                val freshIfCached = !isItemCached ||
+                    (ReputationInfo.parseIsoTimestampMillis(item.checkedAt)?.let { ts ->
+                        val age = nowMillis - ts
+                        age >= -300_000L && age <= ReputationInfo.CLEAN_CACHE_TTL_MS
+                    } ?: false)
+                hasProviderId && verdictClean && statusOk && notStaleReason && freshIfCached
+            }
+            if (!(summaryClean && complete && allProvidersClean)) {
+                return false
+            }
+            val rep = reputation
+            if (rep != null) {
+                if (rep.isNotConfigured || rep.isProviderError || rep.isUnknown) {
+                    return false
+                }
+                if (!rep.isQueried || !rep.isNoKnownThreat || rep.source.trim().isBlank()) {
+                    return false
+                }
+                if (rep.safeDetails.contains("stale_or_undated_report", ignoreCase = true)) {
+                    return false
+                }
+                if (rep.isCachedResponse && !rep.isFreshWithinCleanTtl(nowMillis)) {
+                    return false
+                }
+            }
+            return true
+        }
+
+        val rep = reputation ?: return false
+        if (rep.isNotConfigured || rep.isProviderError || rep.isUnknown) {
+            return false
+        }
+        if (!rep.isQueried || !rep.isNoKnownThreat) {
+            return false
+        }
+        if (rep.source.trim().isBlank()) {
+            return false
+        }
+        if (rep.safeDetails.contains("stale_or_undated_report", ignoreCase = true)) {
+            return false
+        }
+        if (rep.isCachedResponse && !rep.isFreshWithinCleanTtl(nowMillis)) {
+            return false
+        }
+        return true
+    }
+
+    /**
      * Resolves genuine confirmed-threat source labels without hardcoding PhishTank.
      */
     fun resolveConfirmedThreatSources(): List<String> {
@@ -521,7 +642,10 @@ data class ScanResponse(
  * Pure, fail-closed M020 decision resolver mapping backend `ScanResponse` into one of the
  * six authoritative [RiskClassification] outcomes without trusting malformed or incomplete states.
  */
-fun resolveEffectiveDecision(response: ScanResponse?): EffectiveDecisionResult {
+fun resolveEffectiveDecision(
+    response: ScanResponse?,
+    nowMillisProvider: () -> Long = { System.currentTimeMillis() }
+): EffectiveDecisionResult {
     if (response == null) {
         return EffectiveDecisionResult(
             classification = RiskClassification.UNKNOWN,
@@ -614,13 +738,23 @@ fun resolveEffectiveDecision(response: ScanResponse?): EffectiveDecisionResult {
     }
 
     if (effectiveLegacyToken == "no_known_threat" && response.hasRequiredIdentity) {
+        if (response.hasVerifiedCleanReputation(nowMillisProvider())) {
+            return EffectiveDecisionResult(
+                classification = RiskClassification.NO_KNOWN_THREAT_DETECTED,
+                hasAuthoritativeRiskDecision = false,
+                usedLegacyFallback = true,
+                malformedRiskDecision = false,
+                hasDeepInspection = hasDeep,
+                fallbackNote = "Basic scan only: hybrid risk engine and deep page inspection were not evaluated."
+            )
+        }
         return EffectiveDecisionResult(
-            classification = RiskClassification.NO_KNOWN_THREAT_DETECTED,
+            classification = RiskClassification.UNKNOWN,
             hasAuthoritativeRiskDecision = false,
             usedLegacyFallback = true,
             malformedRiskDecision = false,
             hasDeepInspection = hasDeep,
-            fallbackNote = "Basic scan only: hybrid risk engine and deep page inspection were not evaluated."
+            fallbackNote = "Basic heuristic check found no syntax issues, but external threat intelligence has not verified this link."
         )
     }
 

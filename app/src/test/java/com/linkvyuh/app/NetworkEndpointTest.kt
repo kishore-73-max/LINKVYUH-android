@@ -624,10 +624,11 @@ class NetworkEndpointTest {
 
     @Test
     fun testAbsentRiskDecisionUsesSafeLegacyFallback() {
-        val cleanLegacy = gson.fromJson(
+        // Legacy clean without external reputation MUST fail closed to UNKNOWN
+        val unverifiedLegacy = gson.fromJson(
             """
                 {
-                    "scan_id": "m020-legacy-clean",
+                    "scan_id": "m020-legacy-unverified",
                     "original_url": "https://example.com",
                     "verdict": "no_known_threat",
                     "risk_score": 0,
@@ -637,7 +638,36 @@ class NetworkEndpointTest {
             """.trimIndent(),
             ScanResponse::class.java
         )
-        val cleanResolved = resolveEffectiveDecision(cleanLegacy)
+        val unverifiedResolved = resolveEffectiveDecision(unverifiedLegacy)
+        assertEquals(RiskClassification.UNKNOWN, unverifiedResolved.classification)
+        assertTrue(unverifiedResolved.usedLegacyFallback)
+        assertFalse(unverifiedResolved.hasAuthoritativeRiskDecision)
+        assertEquals(
+            "Basic heuristic check found no syntax issues, but external threat intelligence has not verified this link.",
+            unverifiedResolved.fallbackNote
+        )
+
+        // Legacy clean WITH verified external reputation resolves to NO_KNOWN_THREAT_DETECTED
+        val verifiedLegacy = gson.fromJson(
+            """
+                {
+                    "scan_id": "m020-legacy-verified-clean",
+                    "original_url": "https://example.com",
+                    "verdict": "no_known_threat",
+                    "risk_score": 0,
+                    "detected_signals": [],
+                    "reputation": {
+                        "provider_status": "queried",
+                        "reputation": "no_known_threat",
+                        "source": "safebrowsing",
+                        "cached": false,
+                        "checked_at": "2026-12-16T09:00:00Z"
+                    }
+                }
+            """.trimIndent(),
+            ScanResponse::class.java
+        )
+        val cleanResolved = resolveEffectiveDecision(verifiedLegacy)
         assertEquals(RiskClassification.NO_KNOWN_THREAT_DETECTED, cleanResolved.classification)
         assertTrue(cleanResolved.usedLegacyFallback)
         assertFalse(cleanResolved.hasAuthoritativeRiskDecision)
@@ -1156,5 +1186,266 @@ class NetworkEndpointTest {
         val log403 = ScanRepository.formatSafeHttpErrorLog(403)
         assertTrue(log403.contains("403"))
         assertTrue(log403.contains("auth_error"))
+    }
+
+    @Test
+    fun testHeuristicOnlyAndUnverifiedLegacyResponsesRequireConfirmationAndNeverClaimVerifiedClean() {
+        val targetUrl = "https://example.com/path"
+        val fixedNowMs = java.time.Instant.parse("2026-12-16T10:00:00Z").toEpochMilli()
+
+        // 1. Missing reputation
+        val missingRep = gson.fromJson(
+            """{"scan_id": "c2a-1", "original_url": "$targetUrl", "verdict": "no_known_threat", "risk_score": 0}""",
+            ScanResponse::class.java
+        )
+        assertEquals(RiskClassification.UNKNOWN, resolveEffectiveDecision(missingRep) { fixedNowMs }.classification)
+        assertFalse(missingRep.hasVerifiedCleanReputation(fixedNowMs))
+        val gateMissing = BrowserLaunchGate.authorize(ScanUiState.Success(missingRep), targetUrl, targetUrl, confirmationGranted = false)
+        assertFalse(gateMissing.allowed)
+        assertTrue(gateMissing.requiresExplicitConfirmation)
+        assertTrue(BrowserLaunchGate.authorize(ScanUiState.Success(missingRep), targetUrl, targetUrl, confirmationGranted = true).allowed)
+
+        // 2. Unconfigured reputation
+        val notConfigured = gson.fromJson(
+            """
+                {
+                    "scan_id": "c2a-2",
+                    "original_url": "$targetUrl",
+                    "verdict": "no_known_threat",
+                    "risk_score": 0,
+                    "reputation": {"provider_status": "not_configured", "reputation": "unknown", "source": "none", "cached": false}
+                }
+            """.trimIndent(),
+            ScanResponse::class.java
+        )
+        assertEquals(RiskClassification.UNKNOWN, resolveEffectiveDecision(notConfigured) { fixedNowMs }.classification)
+        assertFalse(BrowserLaunchGate.authorize(ScanUiState.Success(notConfigured), targetUrl, targetUrl, confirmationGranted = false).allowed)
+
+        // 3. Unknown reputation from queried provider (e.g. VT 404 or PhishTank unverified)
+        val unknownRep = gson.fromJson(
+            """
+                {
+                    "scan_id": "c2a-3",
+                    "original_url": "$targetUrl",
+                    "verdict": "no_known_threat",
+                    "risk_score": 0,
+                    "reputation": {"provider_status": "queried", "reputation": "unknown", "source": "virustotal", "cached": false, "checked_at": "2026-12-16T09:59:00Z"}
+                }
+            """.trimIndent(),
+            ScanResponse::class.java
+        )
+        assertEquals(RiskClassification.UNKNOWN, resolveEffectiveDecision(unknownRep) { fixedNowMs }.classification)
+
+        // 4. Incomplete or partial threat_intel must NOT yield NO_KNOWN_THREAT_DETECTED
+        val incompleteThreatIntel = gson.fromJson(
+            """
+                {
+                    "scan_id": "c2a-4",
+                    "original_url": "$targetUrl",
+                    "verdict": "no_known_threat",
+                    "risk_score": 0,
+                    "threat_intel": {
+                        "summary_verdict": "no_known_threat_by_all_enabled",
+                        "completeness": {"enabled": 2, "answered": 1, "complete": false},
+                        "providers": [{"provider_id": "safebrowsing", "status": "queried", "verdict": "no_known_threat"}]
+                    }
+                }
+            """.trimIndent(),
+            ScanResponse::class.java
+        )
+        assertEquals(RiskClassification.UNKNOWN, resolveEffectiveDecision(incompleteThreatIntel) { fixedNowMs }.classification)
+
+        // 5. Complete threat_intel cleanly verifies -> NO_KNOWN_THREAT_DETECTED
+        val completeThreatIntel = gson.fromJson(
+            """
+                {
+                    "scan_id": "c2a-5",
+                    "original_url": "$targetUrl",
+                    "verdict": "no_known_threat",
+                    "risk_score": 0,
+                    "threat_intel": {
+                        "summary_verdict": "no_known_threat_by_all_enabled",
+                        "completeness": {"enabled": 1, "answered": 1, "complete": true},
+                        "providers": [{"provider_id": "safebrowsing", "status": "queried", "verdict": "no_known_threat"}]
+                    }
+                }
+            """.trimIndent(),
+            ScanResponse::class.java
+        )
+        assertEquals(RiskClassification.NO_KNOWN_THREAT_DETECTED, resolveEffectiveDecision(completeThreatIntel) { fixedNowMs }.classification)
+        assertTrue(BrowserLaunchGate.authorize(ScanUiState.Success(completeThreatIntel), targetUrl, targetUrl, confirmationGranted = false).allowed)
+
+        // 6. Fresh cached clean reputation (< 1h TTL) vs Expired cached clean reputation (> 1h TTL) & undated cache
+        val freshCached = gson.fromJson(
+            """
+                {
+                    "scan_id": "c2a-6a",
+                    "original_url": "$targetUrl",
+                    "verdict": "no_known_threat",
+                    "risk_score": 0,
+                    "reputation": {"provider_status": "cached", "reputation": "no_known_threat", "source": "safebrowsing", "cached": true, "checked_at": "2026-12-16T09:30:00Z"}
+                }
+            """.trimIndent(),
+            ScanResponse::class.java
+        )
+        assertEquals(RiskClassification.NO_KNOWN_THREAT_DETECTED, resolveEffectiveDecision(freshCached) { fixedNowMs }.classification)
+
+        val expiredCached = gson.fromJson(
+            """
+                {
+                    "scan_id": "c2a-6b",
+                    "original_url": "$targetUrl",
+                    "verdict": "no_known_threat",
+                    "risk_score": 0,
+                    "reputation": {"provider_status": "cached", "reputation": "no_known_threat", "source": "safebrowsing", "cached": true, "checked_at": "2026-12-16T08:00:00Z"}
+                }
+            """.trimIndent(),
+            ScanResponse::class.java
+        )
+        assertFalse(expiredCached.hasVerifiedCleanReputation(fixedNowMs))
+        assertEquals(RiskClassification.UNKNOWN, resolveEffectiveDecision(expiredCached) { fixedNowMs }.classification)
+
+        val undatedCached = gson.fromJson(
+            """
+                {
+                    "scan_id": "c2a-6c",
+                    "original_url": "$targetUrl",
+                    "verdict": "no_known_threat",
+                    "risk_score": 0,
+                    "reputation": {"provider_status": "cached", "reputation": "no_known_threat", "source": "safebrowsing", "cached": true}
+                }
+            """.trimIndent(),
+            ScanResponse::class.java
+        )
+        assertFalse(undatedCached.hasVerifiedCleanReputation(fixedNowMs))
+        assertEquals(RiskClassification.UNKNOWN, resolveEffectiveDecision(undatedCached) { fixedNowMs }.classification)
+
+        // 7. Malicious blocked even with confirmationGranted = true; scan errors remain fail closed
+        val maliciousResp = gson.fromJson(
+            """{"scan_id": "c2a-7", "original_url": "$targetUrl", "risk_decision": {"decision": "CONFIRMED_MALICIOUS", "risk_score": 100}}""",
+            ScanResponse::class.java
+        )
+        assertFalse(BrowserLaunchGate.authorize(ScanUiState.Success(maliciousResp), targetUrl, targetUrl, confirmationGranted = true).allowed)
+        assertFalse(BrowserLaunchGate.authorize(ScanUiState.Error("Network error", null), targetUrl, targetUrl, confirmationGranted = true).allowed)
+
+        // 8. Malformed timestamps and >5-minute future timestamps on cached reputation fail closed
+        for (badTs in listOf("not-a-timestamp", "2026-13-99T00:00:00Z", "", "2026-12-16T10:06:00Z", "2026-12-16T11:30:00Z")) {
+            val badCached = gson.fromJson(
+                """
+                    {
+                        "scan_id": "c2a-8",
+                        "original_url": "$targetUrl",
+                        "verdict": "no_known_threat",
+                        "risk_score": 0,
+                        "reputation": {"provider_status": "cached", "reputation": "no_known_threat", "source": "safebrowsing", "cached": true, "checked_at": "$badTs"}
+                    }
+                """.trimIndent(),
+                ScanResponse::class.java
+            )
+            assertFalse("Expected unverified for timestamp '$badTs'", badCached.hasVerifiedCleanReputation(fixedNowMs))
+            assertEquals("Expected UNKNOWN for timestamp '$badTs'", RiskClassification.UNKNOWN, resolveEffectiveDecision(badCached) { fixedNowMs }.classification)
+        }
+
+        // Minor clock skew within 5 minutes (+2m) remains valid for fresh cache
+        val minorSkewCached = gson.fromJson(
+            """
+                {
+                    "scan_id": "c2a-8-skew-ok",
+                    "original_url": "$targetUrl",
+                    "verdict": "no_known_threat",
+                    "risk_score": 0,
+                    "reputation": {"provider_status": "cached", "reputation": "no_known_threat", "source": "safebrowsing", "cached": true, "checked_at": "2026-12-16T10:02:00Z"}
+                }
+            """.trimIndent(),
+            ScanResponse::class.java
+        )
+        assertTrue(minorSkewCached.hasVerifiedCleanReputation(fixedNowMs))
+        assertEquals(RiskClassification.NO_KNOWN_THREAT_DETECTED, resolveEffectiveDecision(minorSkewCached) { fixedNowMs }.classification)
+
+        // 9. Empty or insufficient threat_intel providers & omitted completeness counts fail closed
+        val emptyProviders = gson.fromJson(
+            """
+                {
+                    "scan_id": "c2a-9a",
+                    "original_url": "$targetUrl",
+                    "verdict": "no_known_threat",
+                    "risk_score": 0,
+                    "threat_intel": {
+                        "summary_verdict": "no_known_threat_by_all_enabled",
+                        "completeness": {"complete": true},
+                        "providers": []
+                    }
+                }
+            """.trimIndent(),
+            ScanResponse::class.java
+        )
+        assertFalse(emptyProviders.hasVerifiedCleanReputation(fixedNowMs))
+        assertEquals(RiskClassification.UNKNOWN, resolveEffectiveDecision(emptyProviders) { fixedNowMs }.classification)
+
+        val mismatchedCountProviders = gson.fromJson(
+            """
+                {
+                    "scan_id": "c2a-9b",
+                    "original_url": "$targetUrl",
+                    "verdict": "no_known_threat",
+                    "risk_score": 0,
+                    "threat_intel": {
+                        "summary_verdict": "no_known_threat_by_all_enabled",
+                        "completeness": {"enabled": 2, "answered": 2, "complete": true},
+                        "providers": [{"provider_id": "safebrowsing", "status": "queried", "verdict": "no_known_threat"}]
+                    }
+                }
+            """.trimIndent(),
+            ScanResponse::class.java
+        )
+        assertFalse(mismatchedCountProviders.hasVerifiedCleanReputation(fixedNowMs))
+        assertEquals(RiskClassification.UNKNOWN, resolveEffectiveDecision(mismatchedCountProviders) { fixedNowMs }.classification)
+
+        val expiredCachedProviderItem = gson.fromJson(
+            """
+                {
+                    "scan_id": "c2a-9c",
+                    "original_url": "$targetUrl",
+                    "verdict": "no_known_threat",
+                    "risk_score": 0,
+                    "threat_intel": {
+                        "summary_verdict": "no_known_threat_by_all_enabled",
+                        "completeness": {"enabled": 1, "answered": 1, "complete": true},
+                        "providers": [{"provider_id": "safebrowsing", "status": "cached", "verdict": "no_known_threat", "cached": true, "checked_at": "2026-12-16T08:00:00Z"}]
+                    }
+                }
+            """.trimIndent(),
+            ScanResponse::class.java
+        )
+        assertFalse(expiredCachedProviderItem.hasVerifiedCleanReputation(fixedNowMs))
+        assertEquals(RiskClassification.UNKNOWN, resolveEffectiveDecision(expiredCachedProviderItem) { fixedNowMs }.classification)
+
+        // 10. Contradictory or unrecognized legacy reputation values fail closed even when threat_intel claims clean
+        for ((repStatus, repVal) in listOf(
+            "queried" to "suspicious",
+            "queried" to "garbage_verdict",
+            "queried" to "",
+            "unexpected_status" to "no_known_threat"
+        )) {
+            val contradictoryLegacy = gson.fromJson(
+                """
+                    {
+                        "scan_id": "c2a-10",
+                        "original_url": "$targetUrl",
+                        "verdict": "no_known_threat",
+                        "risk_score": 0,
+                        "reputation": {"provider_status": "$repStatus", "reputation": "$repVal", "source": "safebrowsing", "cached": false},
+                        "threat_intel": {
+                            "summary_verdict": "no_known_threat_by_all_enabled",
+                            "completeness": {"enabled": 1, "answered": 1, "complete": true},
+                            "providers": [{"provider_id": "safebrowsing", "status": "queried", "verdict": "no_known_threat"}]
+                        }
+                    }
+                """.trimIndent(),
+                ScanResponse::class.java
+            )
+            assertFalse("Expected rejection for $repStatus / $repVal", contradictoryLegacy.hasVerifiedCleanReputation(fixedNowMs))
+            assertEquals(RiskClassification.UNKNOWN, resolveEffectiveDecision(contradictoryLegacy) { fixedNowMs }.classification)
+        }
     }
 }
