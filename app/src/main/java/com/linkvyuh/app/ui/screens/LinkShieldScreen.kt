@@ -1360,10 +1360,17 @@ private fun RiskEvidenceSection(
     if (response.safeSignals.isNotEmpty()) {
         Spacer(modifier = Modifier.height(10.dp))
         Text(
-            text = "Detected Indicators (${response.safeSignals.size})",
+            text = "LOCAL URL HEURISTICS — INDIVIDUAL SIGNAL SEVERITY (${response.safeSignals.size})",
             color = accentColor,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace
+        )
+        Text(
+            text = "Individual heuristic severity is separate from the overall risk decision and band above.",
+            color = TextMuted,
+            fontSize = 10.sp,
+            lineHeight = 13.sp
         )
         Spacer(modifier = Modifier.height(4.dp))
         response.safeSignals.forEach { signal ->
@@ -1620,25 +1627,47 @@ private fun SignalItemCard(signal: DetectedSignal) {
                     fontFamily = FontFamily.Monospace
                 )
 
-                // Severity pill
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(
-                            when (signal.severity.lowercase()) {
-                                "high" -> DangerRed
-                                "medium" -> WarningOrange
-                                else -> StatusPendingYellow
-                            }
-                        )
-                        .padding(horizontal = 6.dp, vertical = 1.dp)
+                // Individual severity & heuristic score pill
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = signal.severity.uppercase(),
-                        color = NavyBackground,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.ExtraBold
-                    )
+                    if (signal.score > 0) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(NavySurfaceElevated)
+                                .border(1.dp, NavyBorder, RoundedCornerShape(4.dp))
+                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                        ) {
+                            Text(
+                                text = "+${signal.score} pts",
+                                color = TextSecondary,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(
+                                when (signal.severity.lowercase()) {
+                                    "high" -> DangerRed
+                                    "medium" -> WarningOrange
+                                    else -> StatusPendingYellow
+                                }
+                            )
+                            .padding(horizontal = 6.dp, vertical = 1.dp)
+                    ) {
+                        Text(
+                            text = signal.severity.uppercase(),
+                            color = NavyBackground,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
                 }
             }
 
