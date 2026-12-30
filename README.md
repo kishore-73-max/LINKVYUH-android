@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/linkvyuh-banner.webp" width="100%" alt="LINKVYUH - Intelligent Link Protection for Android">
+</p>
+
 # LINKVYUH
 
 **LINKVYUH** is an Android phishing and malicious-link detection app that stands between a tapped URL and your browser. Before handing an `http://` or `https://` link off to Chrome, Firefox, or another external browser, it checks the link against the companion [LINKVYUH FastAPI backend](https://github.com/kishore-73-max/LINKVYUH) and enforces a fail-closed launch gate.
